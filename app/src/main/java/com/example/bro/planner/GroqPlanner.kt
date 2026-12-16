@@ -98,7 +98,11 @@ class GroqPlanner(
             val manager = com.example.bro.agent.OnDeviceLlmManager
             manager.generateResponse(SystemPromptManager.UNIFIED_ROUTER_SYSTEM_PROMPT, userPrompt)
         } else {
-            groqRepository.sendPrompt(SystemPromptManager.UNIFIED_ROUTER_SYSTEM_PROMPT, userPrompt)
+            groqRepository.sendPrompt(
+                SystemPromptManager.UNIFIED_ROUTER_SYSTEM_PROMPT,
+                userPrompt,
+                modelOverride = GroqRepository.REASONING_GEMINI_MODEL
+            )
         }
         val decision = TaskIntentClassifier.parseUserRequestDecision(rawResponse)
         Log.i("BRO_ROUTER", "Evaluated request -> $decision (raw: ${rawResponse.take(1000)})")
@@ -129,7 +133,11 @@ class GroqPlanner(
             val manager = com.example.bro.agent.OnDeviceLlmManager
             manager.generateResponse(SystemPromptManager.REQUEST_INTENT_SYSTEM_PROMPT, userPrompt)
         } else {
-            groqRepository.sendPrompt(SystemPromptManager.REQUEST_INTENT_SYSTEM_PROMPT, userPrompt)
+            groqRepository.sendPrompt(
+                SystemPromptManager.REQUEST_INTENT_SYSTEM_PROMPT,
+                userPrompt,
+                modelOverride = GroqRepository.REASONING_GEMINI_MODEL
+            )
         }
         val route = TaskIntentClassifier.parseRequestRoute(rawResponse)
             ?: throw IllegalStateException("The model could not classify this request. Response: ${rawResponse.take(200)}")
@@ -143,8 +151,13 @@ class GroqPlanner(
         visionMode: Boolean
     ): String {
         val systemPrompt = SystemPromptManager.DEFAULT_CHAT_SYSTEM_PROMPT
+        val hubBlock = com.example.bro.bridge.PiMemoryHubClient.fetchContextBlock(context, prompt)
         val recentTurns = com.example.bro.agent.UserConversationMemory.getActiveChatTurns(context)
         val conversationalPrompt = buildString {
+            if (hubBlock.isNotBlank()) {
+                appendLine(hubBlock)
+                appendLine()
+            }
             if (recentTurns.isNotEmpty()) {
                 appendLine("Recent conversation, for context only:")
                 recentTurns.forEach { turn ->
@@ -164,7 +177,9 @@ class GroqPlanner(
         } else {
             groqRepository.sendPrompt(systemPrompt, conversationalPrompt)
         }
-        return reply.trim().ifBlank { throw IllegalStateException("The selected model returned an empty reply.") }
+        val finalReply = reply.trim().ifBlank { throw IllegalStateException("The selected model returned an empty reply.") }
+        com.example.bro.bridge.PiMemoryHubClient.recordTurn(context, prompt, finalReply)
+        return finalReply
     }
 
     suspend fun summarizeScreenOutcome(
@@ -191,7 +206,11 @@ class GroqPlanner(
         """.trimIndent()
 
         return try {
-            val response = groqRepository.sendPrompt(systemPrompt, userPrompt)
+            val response = groqRepository.sendPrompt(
+                systemPrompt,
+                userPrompt,
+                modelOverride = GroqRepository.REASONING_GEMINI_MODEL
+            )
             response.trim().ifBlank { "Task completed." }
         } catch (e: Exception) {
             Log.w("GROQ_PLANNER", "Failed to summarize screen outcome: ${e.message}")
@@ -281,7 +300,11 @@ class GroqPlanner(
         Log.d("GROQ_PLANNER", "Sending planner prompt to selected provider...")
 
         val rawResponse = try {
-            groqRepository.sendPrompt(systemPrompt, userPrompt)
+            groqRepository.sendPrompt(
+                systemPrompt,
+                userPrompt,
+                modelOverride = GroqRepository.REASONING_GEMINI_MODEL
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

@@ -104,6 +104,14 @@ class MainActivity : ComponentActivity() {
         if (savedKey.isNotBlank()) {
             GroqRepository.apiKey = savedKey
         }
+        val savedGeminiKey = prefs.getString("gemini_api_key", "") ?: ""
+        if (savedGeminiKey.isNotBlank()) {
+            GroqRepository.geminiApiKey = savedGeminiKey
+        }
+        val savedGeminiModel = prefs.getString("selected_gemini_model", "") ?: ""
+        if (savedGeminiModel.isNotBlank()) {
+            GroqRepository.selectedGeminiModel = savedGeminiModel
+        }
         val savedOpenRouterKey = prefs.getString("openrouter_api_key", "") ?: ""
         if (savedOpenRouterKey.isNotBlank()) {
             GroqRepository.openRouterApiKey = savedOpenRouterKey
@@ -113,10 +121,59 @@ class MainActivity : ComponentActivity() {
             GroqRepository.selectedOpenRouterModel = savedOpenRouterModel
         }
 
+        cancelReminderIfPresent(intent)
+        handleShareIntent(intent)
+
         setContent {
             BroTheme {
                 BroApp()
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        cancelReminderIfPresent(intent)
+        handleShareIntent(intent)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        runCatching { stopService(Intent(this, OverlayService::class.java)) }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (!isChangingConfigurations && android.provider.Settings.canDrawOverlays(this)) {
+            runCatching { startService(Intent(this, OverlayService::class.java)) }
+        }
+    }
+
+    private fun handleShareIntent(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_SEND) return
+        val streamUri = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(Intent.EXTRA_STREAM, android.net.Uri::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(Intent.EXTRA_STREAM)
+        }
+        val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+        if (streamUri != null || !sharedText.isNullOrBlank()) {
+            com.example.bro.bridge.SharedAttachmentBus.pendingShare.value = Pair(streamUri, sharedText)
+        }
+    }
+
+    private fun cancelReminderIfPresent(intent: Intent?) {
+        if (intent == null) return
+        val dismiss = intent.getBooleanExtra("dismiss_reminder", false)
+        val rid = intent.getStringExtra("reminder_id").orEmpty()
+        if (dismiss || rid.isNotBlank()) {
+            val notifId = intent.getIntExtra(
+                "notification_id",
+                com.example.bro.bridge.ReminderAlarmScheduler.notificationIdFor(rid)
+            )
+            com.example.bro.bridge.ReminderAlarmScheduler.dismiss(this, rid, notifId)
         }
     }
 }
@@ -133,6 +190,23 @@ fun BroApp() {
     var isExportingLog by remember { mutableStateOf(false) }
 
     val prefs = remember { context.getSharedPreferences("bro_prefs", Context.MODE_PRIVATE) }
+    val bridgeConfig = remember { com.example.bro.bridge.BridgeConfig(context) }
+    var activeLlmProvider by remember { mutableStateOf(bridgeConfig.llmProvider) }
+    var showModelPickerDialog by remember { mutableStateOf(false) }
+    var deepSeekApiKeyInput by remember { mutableStateOf(bridgeConfig.deepSeekApiKey) }
+    fun selectLlmProvider(prov: String) {
+        val norm = prov.trim().lowercase().ifBlank { "gemini" }
+        activeLlmProvider = norm
+        bridgeConfig.llmProvider = norm
+        com.example.bro.bridge.PiHubWsClientHolder.get(context).sendSetModel(norm)
+    }
+    var activeMainTab by remember { mutableStateOf(1) }
+    var unifiedPhoneTaskBaseline by remember { mutableStateOf<Int?>(null) }
+    var unifiedPhoneReply by remember { mutableStateOf<Pair<Long, String>?>(null) }
+    var bridgePiUrlInput by remember { mutableStateOf(bridgeConfig.piUrl) }
+    var bridgePcUrlInput by remember { mutableStateOf(bridgeConfig.pcUrl) }
+    var bridgePcTokenInput by remember { mutableStateOf(bridgeConfig.pcAgentToken) }
+    var bridgeAutoSwitchPc by remember { mutableStateOf(bridgeConfig.autoSwitchToPcAfterWake) }
     var apiKey by remember { mutableStateOf(prefs.getString("groq_api_key", GroqRepository.apiKey) ?: "") }
     var systemPromptInput by remember { mutableStateOf(com.example.bro.planner.SystemPromptManager.getSystemPrompt(context)) }
     var visionPromptInput by remember { mutableStateOf(com.example.bro.planner.SystemPromptManager.getVisionSystemPrompt(context)) }
@@ -180,6 +254,17 @@ fun BroApp() {
             Message("⚡ B.R.O. Personal AI Assistant Online. Autonomous phone control ready.", false)
         )
     }
+
+    LaunchedEffect(isRunningTask) {
+        val base = unifiedPhoneTaskBaseline
+        if (!isRunningTask && base != null) {
+            val reply = messages.drop(base).lastOrNull { !it.isUser }?.text
+            unifiedPhoneTaskBaseline = null
+            if (!reply.isNullOrBlank()) {
+                unifiedPhoneReply = System.currentTimeMillis() to reply
+            }
+        }
+    }
     var activeTaskCheckpoint by remember {
         mutableStateOf<com.example.bro.agent.TaskCheckpoint?>(null)
     }
@@ -189,9 +274,21 @@ fun BroApp() {
     var selectedGroqModel by remember {
         mutableStateOf(prefs.getString("selected_groq_model", "llama-3.3-70b-versatile") ?: "llama-3.3-70b-versatile")
     }
+    var geminiApiKey by remember {
+        mutableStateOf(prefs.getString("gemini_api_key", GroqRepository.geminiApiKey) ?: "")
+    }
+    var selectedGeminiModel by remember {
+        mutableStateOf(prefs.getString("selected_gemini_model", "gemini-3.5-flash-lite") ?: "gemini-3.5-flash-lite")
+    }
 
     LaunchedEffect(selectedGroqModel) {
         GroqRepository.selectedGroqModel = selectedGroqModel
+    }
+    LaunchedEffect(geminiApiKey) {
+        GroqRepository.geminiApiKey = geminiApiKey
+    }
+    LaunchedEffect(selectedGeminiModel) {
+        GroqRepository.selectedGeminiModel = selectedGeminiModel
     }
 
     var openRouterApiKey by remember {
@@ -209,7 +306,8 @@ fun BroApp() {
     }
 
     var providerMode by remember {
-        mutableStateOf(prefs.getString("provider_mode", "GROQ") ?: "GROQ")
+        val savedMode = prefs.getString("provider_mode", "GEMINI") ?: "GEMINI"
+        mutableStateOf(if (savedMode == "GROQ") "GEMINI" else savedMode)
     }
     var localPcUrl by remember {
         mutableStateOf(prefs.getString("local_pc_url", "http://192.168.1.35:1234/v1/") ?: "http://192.168.1.35:1234/v1/")
@@ -237,7 +335,13 @@ fun BroApp() {
             true
         }
         try {
-            activeTaskCheckpoint = com.example.bro.agent.TaskCheckpointStore.load(context)
+            val loaded = com.example.bro.agent.TaskCheckpointStore.load(context)
+            if (loaded != null && System.currentTimeMillis() - loaded.updatedAtMillis > 120_000L) {
+                com.example.bro.agent.TaskCheckpointStore.clear(context)
+                activeTaskCheckpoint = null
+            } else {
+                activeTaskCheckpoint = loaded
+            }
         } catch (error: Exception) {
             Log.e("BRO_CHECKPOINT", "Could not load saved task checkpoint.", error)
             messages.add(
@@ -325,6 +429,17 @@ fun BroApp() {
             return
         }
         if (commandText.isBlank() && resumedGoal == null) return
+
+        // Auto-clear stale saved task if user gives any new distinct command
+        if (resumedGoal == null) {
+            val cmdNorm = commandText.trim().lowercase()
+            val isResumeIntent = cmdNorm in setOf("resume", "continue", "yes", "resume task")
+            if (!isResumeIntent && activeTaskCheckpoint != null) {
+                activeTaskCheckpoint = null
+                pendingQuestionGoal = ""
+                scope.launch { com.example.bro.agent.TaskCheckpointStore.clear(context) }
+            }
+        }
 
         // Fact Registration Check (e.g. "my name is srini")
         val factReply = com.example.bro.agent.UserConversationMemory.processFactRegistration(context, commandText)
@@ -643,7 +758,7 @@ fun BroApp() {
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
-                .navigationBarsPadding()
+                .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
         ) {
             // BRO AI Assistant Top HUD Bar
             Surface(
@@ -657,118 +772,112 @@ fun BroApp() {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        // Glowing BRO Avatar
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .size(42.dp)
-                                .scale(if (isRunningTask) orbScale else 1.0f)
-                                .clip(CircleShape)
-                                .background(
-                                    Brush.radialGradient(
-                                        colors = listOf(
-                                            if (isRunningTask) JarvisCyan else JarvisBlue,
-                                            Color.Transparent
-                                        )
-                                    )
-                                )
-                                .border(
-                                    BorderStroke(
-                                        1.5.dp,
-                                        if (isRunningTask) JarvisCyan else JarvisBlue.copy(alpha = orbAlpha)
-                                    ),
-                                    CircleShape
-                                )
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Info,
-                                contentDescription = "BRO Core",
-                                tint = if (isRunningTask) Color.White else JarvisCyan,
-                                modifier = Modifier.size(22.dp)
-                            )
-                        }
-
-                        Spacer(modifier = Modifier.width(12.dp))
-
-                        Column {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    text = "B.R.O. ASSISTANT",
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 17.sp,
-                                    color = JarvisCyan,
-                                    letterSpacing = 1.5.sp,
-                                    fontFamily = FontFamily.Monospace
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Box(
-                                    modifier = Modifier
-                                        .size(7.dp)
-                                        .clip(CircleShape)
-                                        .background(if (isRunningTask) JarvisCyan else JarvisGreen)
-                                )
-                            }
-                            val activeModelDisplay = when (providerMode) {
-                                "GROQ" -> selectedGroqModel
-                                "OPENROUTER" -> selectedOpenRouterModel
-                                "ON_DEVICE" -> com.example.bro.agent.OnDeviceLlmManager.loadedModelName.ifBlank { "ON-DEVICE" }
-                                "LOCAL_PC" -> localModelName
-                                else -> "GROQ"
-                            }
-                            Text(
-                                text = if (isRunningTask) "STATUS: EXECUTING AUTOMATION..." else "MODEL: $activeModelDisplay",
-                                style = MaterialTheme.typography.bodySmall,
-                                fontSize = 10.sp,
-                                color = if (isRunningTask) JarvisCyan else JarvisCyan.copy(alpha = 0.8f),
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
+                    // Left: Drawer button
+                    IconButton(
+                        onClick = {
+                            com.example.bro.bridge.BridgeUiBus.openDrawerTick.value += 1
+                        },
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Text(
+                            text = "☰",
+                            fontSize = 18.sp,
+                            color = JarvisCyan,
+                            fontWeight = FontWeight.Bold
+                        )
                     }
 
-                    Row {
-                        // Clear Chat History Button
-                        IconButton(
-                            onClick = {
-                                messages.clear()
-                                messages.add(Message("⚡ B.R.O. Personal AI Assistant Online. Autonomous phone control ready.", false))
-                                Toast.makeText(context, "🧹 Chat Cleared!", Toast.LENGTH_SHORT).show()
-                            },
+                    // Center: B.R.O. + Logo
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.clickable { showModelPickerDialog = true }
+                    ) {
+                        androidx.compose.foundation.Image(
+                            painter = androidx.compose.ui.res.painterResource(id = R.drawable.bro_app_logo),
+                            contentDescription = "B.R.O.",
                             modifier = Modifier
+                                .size(26.dp)
                                 .clip(CircleShape)
-                                .background(Color(0x2200E5FF))
-                        ) {
-                            Icon(
-                                Icons.Default.Delete,
-                                contentDescription = "Clear History",
-                                tint = JarvisTextSecondary
-                            )
-                        }
-
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "B.R.O.",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 16.sp,
+                            color = Color.White,
+                            letterSpacing = 1.2.sp
+                        )
                         Spacer(modifier = Modifier.width(6.dp))
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(if (isRunningTask) JarvisCyan else JarvisGreen)
+                        )
+                    }
 
-                        // Settings Button
+                    // Right: Small Gear + Three-Dots (⋮)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
                         IconButton(
                             onClick = { showSettingsDialog = true },
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(Color(0x3300E5FF))
+                            modifier = Modifier.size(32.dp)
                         ) {
                             Icon(
                                 Icons.Default.Settings,
                                 contentDescription = "Settings",
-                                tint = JarvisCyan
+                                tint = JarvisTextSecondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                com.example.bro.bridge.BridgeUiBus.toggleControlsTick.value += 1
+                            },
+                            modifier = Modifier.size(32.dp)
+                        ) {
+                            Text(
+                                text = "⋮",
+                                fontSize = 18.sp,
+                                color = JarvisCyan,
+                                fontWeight = FontWeight.Bold
                             )
                         }
                     }
                 }
             }
 
+            com.example.bro.bridge.ChatScreen(
+                config = bridgeConfig,
+                phoneTaskRunning = isRunningTask && unifiedPhoneTaskBaseline != null,
+                phoneTaskReply = unifiedPhoneReply,
+                onTriggerPhoneTask = { cmd ->
+                    if (activeLlmProvider == "deepseek" && bridgeConfig.deepSeekApiKey.isNotBlank()) {
+                        scope.launch {
+                            val bSync = com.example.bro.bridge.BrainSyncManager(context.applicationContext, bridgeConfig)
+                            val dsAgent = com.example.bro.bridge.PhoneDirectGeminiAgent(context.applicationContext, bSync, null)
+                            val res = dsAgent.runDeepSeekUiAgent(cmd, bridgeConfig.sessionId, bridgeConfig.deepSeekApiKey)
+                            val out = res.reply.ifBlank { res.error ?: "Phone agent finished." }
+                            unifiedPhoneReply = System.currentTimeMillis() to out
+                        }
+                    } else {
+                        unifiedPhoneTaskBaseline = messages.size
+                        startTask(cmd)
+                    }
+                },
+                onCancelPhoneTask = {
+                    agentJob?.cancel()
+                    agentJob = null
+                    isRunningTask = false
+                    unifiedPhoneTaskBaseline = null
+                    com.example.bro.ui.EdgeGlowOverlayManager.hide()
+                },
+                modifier = Modifier.weight(1f)
+            )
+            if (false) {
             // System Status HUD Glass Panel
             Card(
                 modifier = Modifier
@@ -1019,7 +1128,48 @@ fun BroApp() {
             }
 
             // 🎓 INTERACTIVE TASK FEEDBACK & DEMO TRAINING CARD
-            if (showFeedbackDialog) {
+            if (showModelPickerDialog) {
+            val options = listOf(
+                Triple("deepseek", "DeepSeek V4.1 Flash", "deepseek-flash · Fast + thinking for PC"),
+                Triple("gemini", "Gemini 3.5 Flash-Lite", "gemini-3.5-flash-lite · Default Hub"),
+                Triple("on_device", "On-Device", "Local phone execution & fallback")
+            )
+            AlertDialog(
+                onDismissRequest = { showModelPickerDialog = false },
+                containerColor = Color(0xFF0E172A),
+                title = { Text("Select B.R.O. LLM Provider", color = JarvisCyan, fontWeight = FontWeight.Bold, fontSize = 16.sp) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        options.forEach { (id, title, sub) ->
+                            val selected = activeLlmProvider == id
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (selected) Color(0xFF173056) else Color(0xFF0A1220),
+                                border = BorderStroke(1.dp, if (selected) JarvisCyan else Color(0x3300E5FF)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        selectLlmProvider(id)
+                                        showModelPickerDialog = false
+                                    }
+                            ) {
+                                Column(modifier = Modifier.padding(12.dp)) {
+                                    Text(title, color = if (selected) JarvisCyan else Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                    Text(sub, color = JarvisTextSecondary, fontSize = 11.sp)
+                                }
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { showModelPickerDialog = false }) {
+                        Text("Close", color = JarvisCyan)
+                    }
+                }
+            )
+        }
+
+        if (showFeedbackDialog) {
                 Surface(
                     color = Color(0xEE0B1626),
                     modifier = Modifier
@@ -1269,6 +1419,7 @@ fun BroApp() {
                     }
                 }
             }
+            }
         }
     }
 
@@ -1308,6 +1459,108 @@ fun BroApp() {
                             .height(380.dp)
                     ) {
                         item {
+                            Text("Brain, Logs & Model", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = JarvisCyan)
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Button(
+                                    onClick = {
+                                        com.example.bro.bridge.BridgeUiBus.syncBrainTick.value += 1
+                                        Toast.makeText(context, "Syncing Brain...", Toast.LENGTH_SHORT).show()
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1A2842))
+                                ) {
+                                    Text("Sync Brain", fontSize = 12.sp, color = JarvisCyan)
+                                }
+                                Button(
+                                    onClick = {
+                                        showSettingsDialog = false
+                                        com.example.bro.bridge.BridgeUiBus.openLogsTick.value += 1
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1A2842))
+                                ) {
+                                    Text("System & Logs", fontSize = 12.sp, color = JarvisCyan)
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(8.dp))
+                            OutlinedButton(
+                                onClick = {
+                                    showSettingsDialog = false
+                                    showModelPickerDialog = true
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                border = BorderStroke(1.dp, Color(0x4400E5FF))
+                            ) {
+                                Text("Switch Active Model ($activeLlmProvider)", fontSize = 12.sp, color = JarvisTextPrimary)
+                            }
+                            Spacer(modifier = Modifier.height(8.dp))
+                            var pcDirectEnabled by remember {
+                                mutableStateOf(bridgeConfig.routeMode == com.example.bro.bridge.BridgeRouteMode.ROUTE_PC)
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(Color(0xFF141E33), RoundedCornerShape(10.dp))
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("PC Direct Mode", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                                    Text("Run tasks on PC & open PC desktop UI", fontSize = 10.sp, color = JarvisTextSecondary)
+                                }
+                                Switch(
+                                    checked = pcDirectEnabled,
+                                    onCheckedChange = { enabled ->
+                                        pcDirectEnabled = enabled
+                                        val nextMode = if (enabled) {
+                                            com.example.bro.bridge.BridgeRouteMode.ROUTE_PC
+                                        } else {
+                                            com.example.bro.bridge.BridgeRouteMode.ROUTE_MULTI
+                                        }
+                                        bridgeConfig.routeMode = nextMode
+                                        com.example.bro.bridge.BridgeUiBus.routeModeOverride.value = nextMode
+                                        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                                            val endpoint = if (enabled) "/ui/open" else "/ui/close"
+                                            val bodyJson = org.json.JSONObject()
+                                                .put("session_id", bridgeConfig.sessionId)
+                                                .toString()
+                                            val jsonMedia = with(okhttp3.MediaType.Companion) {
+                                                "application/json; charset=utf-8".toMediaType()
+                                            }
+                                            val reqBody = with(okhttp3.RequestBody.Companion) {
+                                                bodyJson.toRequestBody(jsonMedia)
+                                            }
+                                            val req = okhttp3.Request.Builder()
+                                                .url("${bridgeConfig.pcUrl.trimEnd('/')}$endpoint")
+                                                .header("Authorization", "Bearer ${bridgeConfig.pcAgentToken}")
+                                                .post(reqBody)
+                                                .build()
+                                            val ok = runCatching {
+                                                okhttp3.OkHttpClient().newCall(req).execute().use { it.isSuccessful }
+                                            }.getOrDefault(false)
+                                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                                Toast.makeText(
+                                                    context,
+                                                    if (enabled) {
+                                                        if (ok) "PC Direct Mode ON — Desktop UI opened" else "PC Direct Mode ON (PC UI unreachable)"
+                                                    } else {
+                                                        "Normal Mode (Multi)"
+                                                    },
+                                                    Toast.LENGTH_SHORT
+                                                ).show()
+                                            }
+                                        }
+                                    }
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(12.dp))
+                        }
+                        item {
                             Text("AI Provider Mode:", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = JarvisCyan)
                             Spacer(modifier = Modifier.height(4.dp))
                             Row(
@@ -1315,9 +1568,9 @@ fun BroApp() {
                                 horizontalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
                                 FilterChip(
-                                    selected = providerMode == "GROQ",
-                                    onClick = { providerMode = "GROQ" },
-                                    label = { Text("🌐 Groq", fontSize = 10.sp) }
+                                    selected = providerMode == "GEMINI",
+                                    onClick = { providerMode = "GEMINI" },
+                                    label = { Text("✨ Gemini", fontSize = 10.sp) }
                                 )
                                 FilterChip(
                                     selected = providerMode == "OPENROUTER",
@@ -1337,13 +1590,13 @@ fun BroApp() {
                             }
                             Spacer(modifier = Modifier.height(10.dp))
 
-                            if (providerMode == "GROQ") {
-                                Text("Groq API Key:", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = JarvisTextPrimary)
+                            if (providerMode == "GEMINI") {
+                                Text("Gemini API Key:", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = JarvisTextPrimary)
                                 Spacer(modifier = Modifier.height(4.dp))
                                 OutlinedTextField(
-                                    value = apiKey,
-                                    onValueChange = { apiKey = it },
-                                    placeholder = { Text("gsk_...", color = JarvisTextSecondary) },
+                                    value = geminiApiKey,
+                                    onValueChange = { geminiApiKey = it },
+                                    placeholder = { Text("AIza...", color = JarvisTextSecondary) },
                                     modifier = Modifier.fillMaxWidth(),
                                     colors = OutlinedTextFieldDefaults.colors(
                                         focusedBorderColor = JarvisCyan,
@@ -1354,25 +1607,54 @@ fun BroApp() {
                                 )
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Text(
-                                    "Get a free API key at console.groq.com",
+                                    "Get an API key at aistudio.google.com",
                                     fontSize = 11.sp,
                                     color = JarvisTextSecondary
                                 )
                                 Spacer(modifier = Modifier.height(10.dp))
-                                Text("Groq Model Selection:", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = JarvisCyan)
+                                Text("Hub / Cross-Device LLM Provider:", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = JarvisCyan)
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    listOf(
+                                        "deepseek" to "DeepSeek V4.1",
+                                        "gemini" to "Gemini 3.5",
+                                        "on_device" to "On-Device"
+                                    ).forEach { (id, label) ->
+                                        FilterChip(
+                                            selected = activeLlmProvider == id,
+                                            onClick = { selectLlmProvider(id) },
+                                            label = { Text(label, fontSize = 10.sp) }
+                                        )
+                                    }
+                                }
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text("DeepSeek API Key (optional offline phone failover):", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = JarvisTextPrimary)
+                                Spacer(modifier = Modifier.height(4.dp))
+                                OutlinedTextField(
+                                    value = deepSeekApiKeyInput,
+                                    onValueChange = { deepSeekApiKeyInput = it },
+                                    placeholder = { Text("sk-...", color = JarvisTextSecondary) },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedBorderColor = JarvisCyan,
+                                        unfocusedBorderColor = Color(0x4400E5FF),
+                                        focusedTextColor = JarvisTextPrimary,
+                                        unfocusedTextColor = JarvisTextPrimary
+                                    )
+                                )
+                                Spacer(modifier = Modifier.height(10.dp))
+                                Text("Conversation / Base Model (Reasoning fixed: gemini-3.5-flash):", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = JarvisCyan)
                                 Spacer(modifier = Modifier.height(4.dp))
 
                                 var modelDropdownExpanded by remember { mutableStateOf(false) }
-                                val groqModels = listOf(
-                                    "llama-3.3-70b-versatile" to "Llama 3.3 70B (High Performance)",
-                                    "llama-3.1-8b-instant" to "Llama 3.1 8B (Ultra Fast)",
-                                    "deepseek-r1-distill-llama-70b" to "DeepSeek R1 70B (Reasoning)",
-                                    "gemma2-9b-it" to "Gemma 2 9B (Google)",
-                                    "mixtral-8x7b-32768" to "Mixtral 8x7B (MoE)",
-                                    "llama3-70b-8192" to "Llama 3 70B",
-                                    "llama3-8b-8192" to "Llama 3 8B"
+                                val geminiModels = listOf(
+                                    "gemini-3.5-flash-lite" to "Gemini 3.5 Flash-Lite (Fast & Efficient)",
+                                    "gemini-3.8-flash-lite" to "Gemini 3.8 Flash-Lite (Latest Lite)",
+                                    "gemini-3.5-flash" to "Gemini 3.5 Flash (Balanced)",
+                                    "gemini-3.8-flash" to "Gemini 3.8 Flash (Latest Flash)"
                                 )
-                                val currentModelLabel = groqModels.firstOrNull { it.first == selectedGroqModel }?.second ?: selectedGroqModel
+                                val currentModelLabel = geminiModels.firstOrNull { it.first == selectedGeminiModel }?.second ?: selectedGeminiModel
 
                                 Box(modifier = Modifier.fillMaxWidth()) {
                                     Surface(
@@ -1392,7 +1674,7 @@ fun BroApp() {
                                         ) {
                                             Column {
                                                 Text(currentModelLabel, color = JarvisCyan, fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                                                Text("Selected ID: $selectedGroqModel", color = JarvisTextSecondary, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
+                                                Text("Selected ID: $selectedGeminiModel", color = JarvisTextSecondary, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
                                             }
                                             Icon(
                                                 imageVector = Icons.Default.ArrowDropDown,
@@ -1410,23 +1692,23 @@ fun BroApp() {
                                             .background(Color(0xFF0B1626))
                                             .border(BorderStroke(1.dp, JarvisCyan), RoundedCornerShape(8.dp))
                                     ) {
-                                        groqModels.forEach { (modelId, label) ->
+                                        geminiModels.forEach { (modelId, label) ->
                                             DropdownMenuItem(
                                                 text = {
                                                     Column {
                                                         Text(
                                                             label,
-                                                            color = if (modelId == selectedGroqModel) JarvisCyan else Color.White,
-                                                            fontWeight = if (modelId == selectedGroqModel) FontWeight.Bold else FontWeight.Normal,
+                                                            color = if (modelId == selectedGeminiModel) JarvisCyan else Color.White,
+                                                            fontWeight = if (modelId == selectedGeminiModel) FontWeight.Bold else FontWeight.Normal,
                                                             fontSize = 12.sp
                                                         )
                                                         Text(modelId, color = JarvisTextSecondary, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
                                                     }
                                                 },
                                                 onClick = {
-                                                    selectedGroqModel = modelId
-                                                    GroqRepository.selectedGroqModel = modelId
-                                                    prefs.edit().putString("selected_groq_model", modelId).apply()
+                                                    selectedGeminiModel = modelId
+                                                    GroqRepository.selectedGeminiModel = modelId
+                                                    prefs.edit().putString("selected_gemini_model", modelId).apply()
                                                     modelDropdownExpanded = false
                                                 }
                                             )
@@ -1882,11 +2164,17 @@ fun BroApp() {
                                         GroqRepository.providerMode = providerMode
                                         GroqRepository.localPcUrl = localPcUrl.trim()
                                         GroqRepository.localModelName = localModelName.trim()
+                                        GroqRepository.geminiApiKey = geminiApiKey.trim()
+                                        GroqRepository.selectedGeminiModel = selectedGeminiModel
                                         GroqRepository.selectedGroqModel = selectedGroqModel
                                         GroqRepository.openRouterApiKey = openRouterApiKey.trim()
                                         GroqRepository.selectedOpenRouterModel = selectedOpenRouterModel.trim()
 
+                                        bridgeConfig.deepSeekApiKey = deepSeekApiKeyInput.trim()
+                                        selectLlmProvider(activeLlmProvider)
                                         prefs.edit()
+                                            .putString("gemini_api_key", geminiApiKey.trim())
+                                            .putString("selected_gemini_model", selectedGeminiModel)
                                             .putString("groq_api_key", apiKey.trim())
                                             .putString("provider_mode", providerMode)
                                             .putString("local_pc_url", localPcUrl.trim())
@@ -1906,6 +2194,64 @@ fun BroApp() {
                                 ) {
                                     Text("Save Settings", fontSize = 11.sp, color = Color.Black, fontWeight = FontWeight.Bold)
                                 }
+                            }
+                        }
+
+                        item {
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Text("Pi / PC Bridge Endpoints:", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = JarvisCyan)
+                            Spacer(modifier = Modifier.height(4.dp))
+                            OutlinedTextField(
+                                value = bridgePiUrlInput,
+                                onValueChange = { bridgePiUrlInput = it },
+                                label = { Text("Pi Bridge URL", fontSize = 11.sp) },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = JarvisCyan,
+                                    unfocusedBorderColor = Color(0x4400E5FF),
+                                    focusedTextColor = JarvisTextPrimary,
+                                    unfocusedTextColor = JarvisTextPrimary
+                                )
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            OutlinedTextField(
+                                value = bridgePcUrlInput,
+                                onValueChange = { bridgePcUrlInput = it },
+                                label = { Text("PC Worker URL", fontSize = 11.sp) },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = JarvisCyan,
+                                    unfocusedBorderColor = Color(0x4400E5FF),
+                                    focusedTextColor = JarvisTextPrimary,
+                                    unfocusedTextColor = JarvisTextPrimary
+                                )
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            OutlinedTextField(
+                                value = bridgePcTokenInput,
+                                onValueChange = { bridgePcTokenInput = it },
+                                label = { Text("PC_AGENT_TOKEN", fontSize = 11.sp) },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = JarvisCyan,
+                                    unfocusedBorderColor = Color(0x4400E5FF),
+                                    focusedTextColor = JarvisTextPrimary,
+                                    unfocusedTextColor = JarvisTextPrimary
+                                )
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text("Auto-switch to Direct PC after Wake", fontSize = 11.sp, color = JarvisTextPrimary)
+                                Switch(
+                                    checked = bridgeAutoSwitchPc,
+                                    onCheckedChange = { bridgeAutoSwitchPc = it }
+                                )
                             }
                         }
                     }
@@ -2029,10 +2375,15 @@ fun BroApp() {
             confirmButton = {
                 Button(
                     onClick = {
+                        GroqRepository.geminiApiKey = geminiApiKey.trim()
+                        GroqRepository.selectedGeminiModel = selectedGeminiModel
                         GroqRepository.apiKey = apiKey.trim()
                         GroqRepository.openRouterApiKey = openRouterApiKey.trim()
                         GroqRepository.selectedOpenRouterModel = selectedOpenRouterModel.trim()
                         prefs.edit()
+                            .putString("gemini_api_key", geminiApiKey.trim())
+                            .putString("selected_gemini_model", selectedGeminiModel)
+                            .putString("provider_mode", providerMode)
                             .putString("groq_api_key", apiKey.trim())
                             .putString("openrouter_api_key", openRouterApiKey.trim())
                             .putString("selected_openrouter_model", selectedOpenRouterModel.trim())
@@ -2041,6 +2392,10 @@ fun BroApp() {
                             .apply()
                         com.example.bro.planner.SystemPromptManager.saveSystemPrompt(context, systemPromptInput)
                         com.example.bro.planner.SystemPromptManager.saveVisionSystemPrompt(context, visionPromptInput)
+                        bridgeConfig.piUrl = bridgePiUrlInput
+                        bridgeConfig.pcUrl = bridgePcUrlInput
+                        bridgeConfig.pcAgentToken = bridgePcTokenInput
+                        bridgeConfig.autoSwitchToPcAfterWake = bridgeAutoSwitchPc
                         showSettingsDialog = false
                         Toast.makeText(context, "Settings Saved!", Toast.LENGTH_SHORT).show()
                     },

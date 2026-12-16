@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
@@ -10,6 +12,7 @@ android {
     compileSdk {
         version = release(36)
     }
+    ndkVersion = "27.0.12077973"
 
     defaultConfig {
         applicationId = "com.example.bro"
@@ -17,6 +20,25 @@ android {
         targetSdk = 36
         versionCode = 1
         versionName = "1.0"
+
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
+        externalNativeBuild {
+            cmake {
+                cppFlags += listOf("-std=c++17", "-fPIC", "-O3")
+                arguments += listOf("-DANDROID_STL=c++_shared")
+            }
+        }
+
+        val localProps = Properties().apply {
+            val lp = rootProject.file("local.properties")
+            if (lp.exists()) lp.inputStream().use { load(it) }
+        }
+        val geminiKey = (localProps.getProperty("GEMINI_API_KEY") ?: System.getenv("GEMINI_API_KEY") ?: "").replace("\"", "")
+        buildConfigField("String", "GEMINI_API_KEY", "\"$geminiKey\"")
+        val deepSeekKey = (localProps.getProperty("DEEPSEEK_API_KEY") ?: System.getenv("DEEPSEEK_API_KEY") ?: "").replace("\"", "")
+        buildConfigField("String", "DEEPSEEK_API_KEY", "\"$deepSeekKey\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -41,6 +63,13 @@ android {
     }
     buildFeatures {
         compose = true
+        buildConfig = true
+    }
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
     }
     testOptions {
         unitTests.isReturnDefaultValues = true
@@ -82,6 +111,8 @@ dependencies {
 
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.squareup.okhttp3:logging-interceptor:4.12.0")
+    implementation("androidx.work:work-runtime-ktx:2.9.1")
+    implementation("com.github.mwiede:jsch:0.2.18")
 
     // On-Device LLM Inference (MediaPipe & ONNX)
     implementation("com.google.mediapipe:tasks-genai:0.10.27")

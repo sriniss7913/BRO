@@ -2,7 +2,16 @@ package com.example.bro.network
 
 import android.util.Log
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.concurrent.TimeUnit
 
 class GroqRepository(
     private val api: GroqApi = RetrofitClient.api
@@ -10,20 +19,27 @@ class GroqRepository(
 
     companion object {
 
-        // IMPORTANT:
-        // Do not ship a permanent API key inside the APK.
-        // We'll move this to secure/local configuration later.
-        var apiKey: String = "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"
-        var providerMode: String = "GROQ" // "GROQ", "OPENROUTER", "LOCAL_PC", "ON_DEVICE"
+        var apiKey: String = ""
+        var geminiApiKey: String = ""
+        var selectedGeminiModel: String = "gemini-3.5-flash-lite"
+        const val REASONING_GEMINI_MODEL: String = "gemini-3.5-flash"
+        var providerMode: String = "GEMINI" // "GEMINI", "OPENROUTER", "LOCAL_PC", "ON_DEVICE"
         var localPcUrl: String = "http://192.168.1.35:1234/v1/"
         var localModelName: String = "local-model"
         var selectedGroqModel: String = "llama-3.3-70b-versatile"
         var openRouterApiKey: String = ""
         var selectedOpenRouterModel: String = "meta-llama/llama-3.3-70b-instruct"
 
+        private val geminiHttpClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(90, TimeUnit.SECONDS)
+                .build()
+        }
+
         fun isCloudConfigured(): Boolean {
             return when (providerMode) {
-                "GROQ" -> apiKey.isNotBlank() && !apiKey.contains("PASTE_")
+                "GEMINI" -> geminiApiKey.isNotBlank()
                 "OPENROUTER" -> openRouterApiKey.isNotBlank()
                 "LOCAL_PC" -> localPcUrl.isNotBlank()
                 "ON_DEVICE" -> false
@@ -71,7 +87,8 @@ class GroqRepository(
         systemPrompt: String,
         userPrompt: String,
         maxOutputTokens: Int? = null,
-        requestJsonObject: Boolean = false
+        requestJsonObject: Boolean = false,
+        modelOverride: String? = null
     ): String {
 
         val now = System.currentTimeMillis()
@@ -201,6 +218,64 @@ class GroqRepository(
         }
 
         val key = apiKey.trim()
+
+        if (providerMode == "GEMINI" || providerMode == "GROQ") {
+            val gKey = geminiApiKey.trim()
+            if (gKey.isBlank()) {
+                throw Exception("Gemini API key is missing. Please enter your Gemini API key in Settings.")
+            }
+            val gModel = modelOverride?.takeIf { it.isNotBlank() } ?: selectedGeminiModel.ifBlank { "gemini-3.5-flash-lite" }
+            val currentRequest = ++requestCount
+            val startTime = System.currentTimeMillis()
+            val payload = JSONObject().apply {
+                if (systemPrompt.isNotBlank()) {
+                    put(
+                        "systemInstruction",
+                        JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt)))
+                    )
+                }
+                put(
+                    "contents",
+                    JSONArray().put(
+                        JSONObject()
+                            .put("role", "user")
+                            .put("parts", JSONArray().put(JSONObject().put("text", userPrompt)))
+                    )
+                )
+                val genCfg = JSONObject()
+                if (maxOutputTokens != null) genCfg.put("maxOutputTokens", maxOutputTokens)
+                if (requestJsonObject) genCfg.put("responseMimeType", "application/json")
+                if (genCfg.length() > 0) put("generationConfig", genCfg)
+            }
+            val url = "https://generativelanguage.googleapis.com/v1beta/models/$gModel:generateContent?key=$gKey"
+            val req = Request.Builder()
+                .url(url)
+                .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            return withContext(Dispatchers.IO) {
+                geminiHttpClient.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        throw Exception("Gemini API Error (${resp.code}): $raw")
+                    }
+                    val json = JSONObject(raw)
+                    val candidates = json.optJSONArray("candidates")
+                    val text = candidates
+                        ?.optJSONObject(0)
+                        ?.optJSONObject("content")
+                        ?.optJSONArray("parts")
+                        ?.optJSONObject(0)
+                        ?.optString("text")
+                        .orEmpty()
+                    if (text.isBlank()) {
+                        throw Exception("Empty response from Gemini API")
+                    }
+                    successfulCallCount++
+                    Log.d("BRO_GEMINI", "REQUEST #$currentRequest SUCCESS in ${System.currentTimeMillis() - startTime}ms | model=$gModel")
+                    text
+                }
+            }
+        }
 
         if (key.isBlank() || key == "PUT_YOUR_NEW_GROQ_API_KEY_HERE") {
             throw Exception(

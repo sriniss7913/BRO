@@ -62,6 +62,12 @@ class BroAccessibilityService : AccessibilityService() {
         if (root.packageName == packageName)
             return
 
+        val fgPkg = root.packageName?.toString().orEmpty()
+        if (com.example.bro.bridge.AccessibilityWatchdog.isPaymentPackage(fgPkg)) {
+            com.example.bro.bridge.AccessibilityWatchdog.pauseForPayment(applicationContext, fgPkg)
+            return
+        }
+
         // Record user manual actions during Demonstration Mode
         if (com.example.bro.agent.BroTrainingManager.isRecordingDemonstration) {
             val node = event.source
@@ -187,7 +193,100 @@ class BroAccessibilityService : AccessibilityService() {
             "Executing ${action.type} targetId=${action.targetId}"
         )
 
-        return actionExecutor.execute(action)
+        val ok = actionExecutor.execute(action)
+        if (!ok) {
+            forwardErrorToPi("Action failed: type=${action.type} targetId=${action.targetId}")
+        }
+        return ok
+    }
+
+    /**
+     * Pruned semantic node serialization: strips empty containers and numbers actionable nodes.
+     */
+    fun serializePrunedSemanticTree(root: android.view.accessibility.AccessibilityNodeInfo? = rootInActiveWindow): String {
+        if (root == null) return "[]"
+        val lines = mutableListOf<String>()
+        var idx = 1
+        fun walk(node: android.view.accessibility.AccessibilityNodeInfo?) {
+            if (node == null || !node.isVisibleToUser) return
+            val label = node.text?.toString()?.trim().orEmpty()
+                .ifBlank { node.contentDescription?.toString()?.trim().orEmpty() }
+            val actionable = node.isClickable || node.isEditable || node.isCheckable || node.isScrollable
+            if (actionable || label.isNotBlank()) {
+                val rect = android.graphics.Rect()
+                node.getBoundsInScreen(rect)
+                val cls = node.className?.toString()?.substringAfterLast('.') ?: "View"
+                if (actionable) {
+                    lines.add("[$idx] <$cls> \"${label.take(60)}\" (${rect.centerX()},${rect.centerY()})")
+                    idx++
+                } else {
+                    lines.add("[-] <$cls> \"${label.take(60)}\"")
+                }
+            }
+            for (i in 0 until node.childCount) {
+                walk(node.getChild(i))
+            }
+        }
+        walk(root)
+        return lines.take(80).joinToString("\n")
+    }
+
+    fun computeTreeHash(root: android.view.accessibility.AccessibilityNodeInfo? = rootInActiveWindow): Int {
+        if (root == null) return 0
+        return (root.packageName?.toString().orEmpty() + "|" + serializePrunedSemanticTree(root)).hashCode()
+    }
+
+    /**
+     * Self-healing click: performs ACTION_CLICK, waits ~500ms to verify UI tree hash changed,
+     * and falls back to `dispatchGesture` coordinate tap if unchanged.
+     */
+    suspend fun clickNodeWithSelfHealing(node: android.view.accessibility.AccessibilityNodeInfo): Boolean {
+        val beforeHash = computeTreeHash(rootInActiveWindow)
+        val clicked = node.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK)
+        kotlinx.coroutines.delay(500)
+        val afterHash = computeTreeHash(rootInActiveWindow)
+        if (clicked && afterHash != beforeHash) return true
+
+        val rect = android.graphics.Rect()
+        node.getBoundsInScreen(rect)
+        if (rect.width() <= 0 || rect.height() <= 0) return clicked
+        val path = android.graphics.Path().apply {
+            moveTo(rect.centerX().toFloat(), rect.centerY().toFloat())
+        }
+        val gesture = android.accessibilityservice.GestureDescription.Builder()
+            .addStroke(android.accessibilityservice.GestureDescription.StrokeDescription(path, 0L, 60L))
+            .build()
+        val dispatched = dispatchGesture(gesture, null, null)
+        if (!dispatched) {
+            forwardErrorToPi("Self-healing gesture fallback failed at (${rect.centerX()},${rect.centerY()})")
+        }
+        return dispatched
+    }
+
+    private fun forwardErrorToPi(message: String) {
+        val cfg = com.example.bro.bridge.BridgeConfig(applicationContext)
+        val baseUrl = cfg.piUrl.trimEnd('/')
+        val token = cfg.pcAgentToken
+        if (baseUrl.isBlank() || token.isBlank()) return
+        screenshotExecutor.execute {
+            runCatching {
+                val client = okhttp3.OkHttpClient()
+                val media = okhttp3.MediaType.Companion.run { "application/json; charset=utf-8".toMediaType() }
+                val json = org.json.JSONObject().apply {
+                    put("device", "phone")
+                    put("level", "ERROR")
+                    put("component", "accessibility")
+                    put("message", message.take(500))
+                }
+                val body = okhttp3.RequestBody.Companion.run { json.toString().toRequestBody(media) }
+                val req = okhttp3.Request.Builder()
+                    .url("$baseUrl/logs")
+                    .header("Authorization", "Bearer $token")
+                    .post(body)
+                    .build()
+                client.newCall(req).execute().close()
+            }
+        }
     }
 
 } // <-- BroAccessibilityService ends HERE
