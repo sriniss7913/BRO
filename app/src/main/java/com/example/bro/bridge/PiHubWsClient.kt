@@ -56,8 +56,8 @@ class PiHubWsClient(
     private val appContext: Context? = null,
     private val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(4, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .pingInterval(20, TimeUnit.SECONDS)
+        .readTimeout(150, TimeUnit.SECONDS)
+        .pingInterval(120, TimeUnit.SECONDS)
         .build()
 ) {
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
@@ -67,6 +67,7 @@ class PiHubWsClient(
     @Volatile
     private var manualDisconnect = false
     private var reconnectJob: kotlinx.coroutines.Job? = null
+    private var reconnectAttempts = 0
 
     private data class DeferredLogItem(
         val level: String,
@@ -103,6 +104,7 @@ class PiHubWsClient(
 
         ws = client.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                reconnectAttempts = 0
                 _connected.value = true
                 disconnectPcFallback()
                 wsScope.launch {
@@ -270,8 +272,10 @@ class PiHubWsClient(
 
     private fun scheduleReconnect() {
         if (manualDisconnect || reconnectJob?.isActive == true) return
+        val delayMs = (5_000L shl reconnectAttempts.coerceAtMost(5)).coerceAtMost(120_000L)
+        reconnectAttempts++
         reconnectJob = wsScope.launch {
-            kotlinx.coroutines.delay(5_000)
+            kotlinx.coroutines.delay(delayMs)
             if (!manualDisconnect && ws == null) {
                 connect()
             }
@@ -280,6 +284,7 @@ class PiHubWsClient(
 
     fun disconnect() {
         manualDisconnect = true
+        reconnectAttempts = 0
         reconnectJob?.cancel()
         reconnectJob = null
         runCatching { ws?.close(1000, "closed") }

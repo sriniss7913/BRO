@@ -48,28 +48,29 @@ class BroAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-
         if (event == null) return
 
+        val eventPkg = event.packageName?.toString().orEmpty()
+        if (eventPkg == packageName || eventPkg == "com.android.systemui") return
+
+        val isRecording = com.example.bro.agent.BroTrainingManager.isRecordingDemonstration
+        // Ignore high-frequency content-change events unless recording a demonstration;
+        // payment-app watchdog still triggers on TYPE_WINDOW_STATE_CHANGED, and getRoot() reads on-demand.
+        if (!isRecording && event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) return
+
         val root = rootInActiveWindow ?: return
-
-        Log.d(
-            "BRO_EVENT",
-            "Event=${event.eventType}, Package=${root.packageName}"
-        )
-
-        // Ignore our own app
-        if (root.packageName == packageName)
-            return
-
         val fgPkg = root.packageName?.toString().orEmpty()
+
+        // Ignore our own app and SystemUI
+        if (fgPkg == packageName || fgPkg == "com.android.systemui") return
+
         if (com.example.bro.bridge.AccessibilityWatchdog.isPaymentPackage(fgPkg)) {
             com.example.bro.bridge.AccessibilityWatchdog.pauseForPayment(applicationContext, fgPkg)
             return
         }
 
         // Record user manual actions during Demonstration Mode
-        if (com.example.bro.agent.BroTrainingManager.isRecordingDemonstration) {
+        if (isRecording) {
             val node = event.source
             val nodeText = (
                 node?.text?.toString() ?:
@@ -91,13 +92,6 @@ class BroAccessibilityService : AccessibilityService() {
                     }
                 }
             }
-        }
-
-        if (!screenshotOnlyModeEnabled) {
-            Log.d(
-                "BRO_SCREEN",
-                "Event on ${root.packageName}, nodes=${root.childCount}"
-            )
         }
     }
 

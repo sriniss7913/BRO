@@ -24,12 +24,6 @@ android {
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
-        externalNativeBuild {
-            cmake {
-                cppFlags += listOf("-std=c++17", "-fPIC", "-O3")
-                arguments += listOf("-DANDROID_STL=c++_shared")
-            }
-        }
 
         val localProps = Properties().apply {
             val lp = rootProject.file("local.properties")
@@ -64,12 +58,6 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
-    }
-    externalNativeBuild {
-        cmake {
-            path = file("src/main/cpp/CMakeLists.txt")
-            version = "3.22.1"
-        }
     }
     testOptions {
         unitTests.isReturnDefaultValues = true
